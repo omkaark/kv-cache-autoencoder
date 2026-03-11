@@ -21,19 +21,20 @@ from src.model import KvCacheAutoencoder
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--run-name", default="no-name")
     parser.add_argument("--model-name", default="Qwen/Qwen2.5-0.5B")
     parser.add_argument("--dataset-name", default="roneneldan/TinyStories")
     parser.add_argument("--dataset-split", default="train")
     parser.add_argument("--text-column", default="text")
-    parser.add_argument("--output-dir", default="artifacts")
+    parser.add_argument("--output-dir", default="models")
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--hidden-channels", type=int, default=128)
     parser.add_argument("--max-train-steps", type=int, default=None)
-    parser.add_argument("--save-every", type=int, default=2500)
+    parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument(
         "--resume-from",
@@ -91,9 +92,16 @@ def save_checkpoint(
     print(f"saved -> {ckpt_path}", flush=True)
 
 
+def variance_loss(latent: torch.Tensor, eps: float = 1e-6, return_std: bool = False) -> torch.Tensor:
+    std = latent.std(dim=0).clamp_min(eps)
+    if return_std:
+        return F.relu(1.0 - std).mean(), std
+    return F.relu(1.0 - std).mean()
+
+
 def main() -> None:
     args = parse_args()
-    output_dir = Path(args.output_dir)
+    output_dir = Path(f"{args.output_dir}/{args.run_name}")
     output_dir.mkdir(parents=True, exist_ok=True)
     resume_ckpt_path = resolve_resume_checkpoint(args.resume_from)
 
@@ -151,17 +159,13 @@ def main() -> None:
         "model_name": args.model_name,
         "dataset_name": args.dataset_name,
         "layout": asdict(layout),
-        "latent_shape": [3, 128, 128],
-        "compression_ratio": 8.0,
-        "normalization": "GroupNorm(groups=channels) per-channel per-sample",
-        "loss": "MSE in normalized space",
     }
     (output_dir / "run_config.json").write_text(json.dumps(metadata, indent=2))
 
     wandb.login()
     wandb.init(
         project="kv-cache-viz",
-        name="per-channel-norm-space",
+        name=args.run_name,
         config={**vars(args), **metadata},
         resume="allow",
     )
@@ -179,7 +183,9 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             with autocast(device_type="cuda" if device.type == "cuda" else "cpu", enabled=device.type == "cuda"):
                 recon_norm, cache_norm, latent = autoencoder(cache)
-                loss = F.mse_loss(recon_norm, cache_norm)
+                mse = F.mse_loss(recon_norm, cache_norm)
+                var_loss, latent_std = variance_loss(latent, return_std=True)
+                loss = mse + 0.01 * var_loss
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(autoencoder.parameters(), max_norm=1.0)
@@ -187,11 +193,11 @@ def main() -> None:
 
             step += 1
 
-            wandb.log(
-                {
+            wandb.log({
                     "train/loss": loss.item(),
-                    "train/epoch": epoch,
-                    "train/batch_size": int(cache.shape[0]),
+                    "train/mse": mse.item(),
+                    "train/var_loss": var_loss.item(),
+                    "train/latent_std": latent_std.mean().item(),
                 },
                 step=step,
             )
